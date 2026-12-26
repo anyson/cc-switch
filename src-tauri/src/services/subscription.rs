@@ -936,7 +936,25 @@ fn is_codex_token_stale(last_refresh: &str, now_secs: i64) -> bool {
 struct CodexRateLimitWindow {
     used_percent: Option<f64>,
     limit_window_seconds: Option<i64>,
+    reset_after_seconds: Option<i64>,
     reset_at: Option<i64>,
+}
+
+fn codex_window_resets_at(window: &CodexRateLimitWindow, used: f64) -> Option<String> {
+    // OpenAI `wham/usage` 的 `used_percent` 是取整后的整数：刚发过一条消息时
+    // `used_percent` 仍可能是 0，但 `reset_after_seconds` 已严格小于窗口总时长。
+    // 只有 `used == 0.0` 且 `reset_after_seconds >= limit_window_seconds`（或无重置秒数）时
+    // 才隐藏占位时间；已开始倒计时则保留 `reset_at`。
+    let is_placeholder = used == 0.0
+        && match (window.reset_after_seconds, window.limit_window_seconds) {
+            (Some(after), Some(limit)) => after >= limit,
+            _ => true,
+        };
+    if is_placeholder {
+        None
+    } else {
+        window.reset_at.and_then(unix_ts_to_iso)
+    }
 }
 
 #[derive(Deserialize)]
@@ -1205,14 +1223,7 @@ pub(crate) async fn query_codex_usage(
                         .map(window_seconds_to_tier_name)
                         .unwrap_or_else(|| "unknown".to_string()),
                     utilization: used,
-                    // 已用额度为 0 时，上游可能返回当前时间加窗口时长；
-                    // 隐藏该占位时间，避免产生虚假的倒计时。
-                    // 使用原始用量，保留非零用量取整后仍剩余 100% 的倒计时。
-                    resets_at: if used == 0.0 {
-                        None
-                    } else {
-                        window.reset_at.and_then(unix_ts_to_iso)
-                    },
+                    resets_at: codex_window_resets_at(&window, used),
                     used_value_usd: None,
                     pace_window: Default::default(),
                     max_value_usd: None,
@@ -2666,5 +2677,40 @@ mod tests {
         // 其他窗口按小时/天回退命名
         assert_eq!(window_seconds_to_tier_name(3600), "1_hour");
         assert_eq!(window_seconds_to_tier_name(86400), "1_day");
+    }
+
+    #[test]
+    fn codex_window_resets_at_distinguishes_unstarted_and_started_zero_percent() {
+        let unstarted = CodexRateLimitWindow {
+            used_percent: Some(0.0),
+            limit_window_seconds: Some(18000),
+            reset_after_seconds: Some(18000),
+            reset_at: Some(1_798_293_220),
+        };
+        assert_eq!(codex_window_resets_at(&unstarted, 0.0), None);
+
+        let started_zero_pct = CodexRateLimitWindow {
+            used_percent: Some(0.0),
+            limit_window_seconds: Some(18000),
+            reset_after_seconds: Some(17999),
+            reset_at: Some(1_798_293_220),
+        };
+        assert!(codex_window_resets_at(&started_zero_pct, 0.0).is_some());
+
+        let weekly_started_zero_pct = CodexRateLimitWindow {
+            used_percent: Some(0.0),
+            limit_window_seconds: Some(604800),
+            reset_after_seconds: Some(604799),
+            reset_at: Some(1_798_880_020),
+        };
+        assert!(codex_window_resets_at(&weekly_started_zero_pct, 0.0).is_some());
+
+        let used_nonzero = CodexRateLimitWindow {
+            used_percent: Some(4.0),
+            limit_window_seconds: Some(18000),
+            reset_after_seconds: Some(18000),
+            reset_at: Some(1_798_293_220),
+        };
+        assert!(codex_window_resets_at(&used_nonzero, 4.0).is_some());
     }
 }
